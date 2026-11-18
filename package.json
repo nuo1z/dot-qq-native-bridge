@@ -1,0 +1,58 @@
+{
+  "name": "dot-qq-native-bridge",
+  "version": "0.1.0-preview.1",
+  "private": true,
+  "type": "module",
+  "description": "Single-owner QQ private chat with an existing ChatGPT dot, with optional MCP compatibility",
+  "engines": {
+    "node": ">=24.15.0 <25"
+  },
+  "scripts": {
+    "start": "node native/run.js --run",
+    "test": "npm run test:legacy && npm run test:native",
+    "test:coverage": "node --test --test-concurrency=1 --experimental-test-coverage test/*.test.js",
+    "simulate": "node scripts/simulate.js",
+    "simulate:gateway": "node scripts/simulate-gateway.js",
+    "connect:qq": "node scripts/connect-qq.js",
+    "status": "node --env-file-if-exists=.env scripts/status.js",
+    "verify:qq": "node --env-file-if-exists=.env scripts/verify-qq-capture.js",
+    "check": "node scripts/check.js",
+    "start:mcp": "node --env-file-if-exists=.env src/main.js",
+    "native:build": "node native/build.js",
+    "native:setup": "node native/setup.js",
+    "native:check": "node native/run.js --check",
+    "native:probe": "node native/run.js --probe",
+    "native:status": "node native/run.js --status",
+    "test:legacy": "node --test --test-concurrency=1 test/*.test.js",
+    "test:native": "node --test --test-concurrency=1 native/test/*.test.js"
+  },
+  "license": "(AGPL-3.0-only AND MIT)",
+  "dependencies": {
+    "@dot-bridge/core": "file:vendor/dot-bridge-core-0.12.0.tgz",
+    "@tencent-connect/qqbot-connector": "1.2.0",
+    "silk-wasm": "3.7.1",
+    "ws": "8.21.0"
+  },
+  "exports": {
+    "./adapter": "./src/tunnel-adapter.js",
+    "./config": "./src/config.js",
+    "./server": "./src/server.js",
+    "./runtime/live": "./scripts/qq-service.js",
+    "./runtime/readiness": "./scripts/run-tunnel-readiness.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/",
+    "scripts/",
+    "vendor/",
+    "docs/",
+    "plugin/",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_NOTICES.en.md",
+    "native/",
+    "!native/bin/"
+  ]
+}

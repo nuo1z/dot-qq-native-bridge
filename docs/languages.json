@@ -1,0 +1,33 @@
+{
+  "default_language": "zh-CN",
+  "pages": [
+    {
+      "zh-CN": "README.md",
+      "en": "README.en.md"
+    },
+    {
+      "zh-CN": "docs/deployment.md",
+      "en": "docs/deployment.en.md"
+    },
+    {
+      "zh-CN": "docs/configuration.md",
+      "en": "docs/configuration.en.md"
+    },
+    {
+      "zh-CN": "docs/troubleshooting.md",
+      "en": "docs/troubleshooting.en.md"
+    },
+    {
+      "zh-CN": "docs/development.md",
+      "en": "docs/development.en.md"
+    },
+    {
+      "zh-CN": "THIRD_PARTY_NOTICES.md",
+      "en": "THIRD_PARTY_NOTICES.en.md"
+    },
+    {
+      "zh-CN": "plugin/README.md",
+      "en": "plugin/README.en.md"
+    }
+  ]
+}

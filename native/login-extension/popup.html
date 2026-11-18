@@ -1,0 +1,8 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>连接原 dot</title>
+<style>body{font:14px system-ui;width:340px;padding:18px;line-height:1.6}input{box-sizing:border-box;width:100%;padding:8px}button{margin-top:14px;padding:9px}#status{white-space:pre-wrap}</style>
+<h2>连接你的原 dot</h2>
+<p>先在此浏览器的普通窗口登录拥有 dot 的 ChatGPT 账号。支持 Firefox 和 Chrome。粘贴本地导入程序生成的配对地址。</p>
+<input id="pair" type="password" placeholder="http://127.0.0.1:端口/#配对码" autocomplete="off">
+<p>点击后，会将当前 ChatGPT 登录会话交给本机桥接程序。该凭据具有账号级权限，只应连接你自己运行的程序。</p>
+<button id="connect">授权给本机 QQ 桥接</button><p id="status"></p>
+<script src="popup.js"></script></html>

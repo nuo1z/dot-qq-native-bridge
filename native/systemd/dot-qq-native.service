@@ -1,0 +1,18 @@
+[Unit]
+Description=QQ private chat bridge to dot
+After=network-online.target
+
+[Service]
+Type=simple
+# Installed as a user service. Set these paths to the clone and Node 24 executable.
+WorkingDirectory=%h/dot-qq-bridge
+ExecStart=/usr/bin/node native/run.js --run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=70
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

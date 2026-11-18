@@ -1,0 +1,15 @@
+**
+!package.json
+!package-lock.json
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!src/
+src/**
+!src/*.js
+!scripts/
+scripts/**
+!scripts/*.js
+!vendor/
+vendor/**
+!vendor/core-release.json
+!vendor/dot-bridge-core-*.tgz

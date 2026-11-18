@@ -1,0 +1,512 @@
+// Modified for dot-qq-bridge on 2026-11-18: native HTTP diagnostics.
+package chatgpt
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Credentials struct {
+	AccessToken  string `json:"access_token"`
+	SessionToken string `json:"session_token,omitempty"`
+}
+type Identity struct {
+	Account, User string
+	AccountUser   string
+	Email         string
+	Issued        time.Time
+	Expires       time.Time
+}
+
+func (i Identity) IsSelf(member string) bool {
+	return member != "" && (member == i.User || member == i.AccountUser)
+}
+
+func (c Credentials) Identity() (Identity, error) {
+	var out Identity
+	parts := strings.Split(c.AccessToken, ".")
+	if len(parts) != 3 {
+		return out, errors.New("invalid access token; reconnect ChatGPT")
+	}
+	data, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return out, errors.New("invalid access token encoding")
+	}
+	var claims struct {
+		Iat  int64 `json:"iat"`
+		Exp  int64 `json:"exp"`
+		Auth struct {
+			Account     string `json:"chatgpt_account_id"`
+			User        string `json:"chatgpt_user_id"`
+			AccountUser string `json:"chatgpt_account_user_id"`
+		} `json:"https://api.openai.com/auth"`
+		Profile struct {
+			Email string `json:"email"`
+		} `json:"https://api.openai.com/profile"`
+	}
+	if json.Unmarshal(data, &claims) != nil || claims.Auth.Account == "" || claims.Auth.User == "" || claims.Exp == 0 {
+		return out, errors.New("access token has no supported ChatGPT account identity")
+	}
+	out = Identity{Account: claims.Auth.Account, User: claims.Auth.User, AccountUser: claims.Auth.AccountUser, Email: claims.Profile.Email, Issued: time.Unix(claims.Iat, 0), Expires: time.Unix(claims.Exp, 0)}
+	return out, nil
+}
+
+type Profile struct {
+	Status string `json:"status"`
+	ID     string `json:"id"`
+	Name   string `json:"display_name"`
+	Room   string `json:"messaging_room_id"`
+	Thread string `json:"active_root_thread_id"`
+}
+
+func (p Profile) DisplayName() string {
+	if name := strings.TrimSpace(p.Name); name != "" {
+		return name
+	}
+	return "Your dot"
+}
+
+type Message struct {
+	ID                 string                   `json:"id"`
+	Created            time.Time                `json:"created_at"`
+	Updated            time.Time                `json:"updated_at"`
+	Sender             string                   `json:"account_user_id"`
+	RequestID          string                   `json:"request_id"`
+	Deleted            *time.Time               `json:"deleted_at"`
+	Threads            map[string]*ThreadStatus `json:"-"`
+	Reactions          map[string]string        `json:"reactions"`
+	ReplyTo            *ReplyTarget             `json:"reply_to,omitempty"`
+	ReplyRootMessageID string                   `json:"reply_root_message_id,omitempty"`
+	Content            struct {
+		Text        string            `json:"text"`
+		Attachments []json.RawMessage `json:"attachments"`
+		Elicitation *Elicitation      `json:"elicitation,omitempty"`
+	} `json:"content"`
+}
+type Room struct {
+	Type         string        `json:"type"`
+	Source       string        `json:"app_source"`
+	ID           string        `json:"id"`
+	Aeon         string        `json:"aeon_id"`
+	ReadReceipts []ReadReceipt `json:"read_receipts"`
+	Members      []struct {
+		ID   string `json:"account_user_id"`
+		Aeon string `json:"aeon_id"`
+		Name string `json:"name"`
+	} `json:"members"`
+	Latest []struct {
+		ID      string    `json:"id"`
+		Created time.Time `json:"created_at"`
+	} `json:"latest_messages"`
+}
+type Page struct {
+	Items []Message `json:"items"`
+	Next  string    `json:"next_cursor"`
+	Prev  string    `json:"prev_cursor"`
+}
+
+var (
+	ErrTransport    = errors.New("ChatGPT transport failed")
+	ErrNoPrimaryDot = errors.New("no available primary Dot; select an existing Dot in ChatGPT")
+)
+
+type HTTPError struct {
+	Status             int
+	Path               string
+	Detail             string
+	Body               string
+	Challenge          bool
+	PrimaryUnavailable bool
+}
+
+func newHTTPError(resp *http.Response) *HTTPError {
+	failure := &HTTPError{
+		Status:    resp.StatusCode,
+		Path:      resp.Request.URL.Path,
+		Challenge: resp.StatusCode == http.StatusForbidden && resp.Header.Get("cf-mitigated") == "challenge",
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var body struct {
+		Detail json.RawMessage `json:"detail"`
+		Error  struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &body) == nil && len(body.Detail) > 0 {
+		failure.Body = strings.TrimSpace(string(body.Detail))
+	} else {
+		failure.Body = strings.TrimSpace(string(raw))
+	}
+	if len(failure.Body) > 500 {
+		failure.Body = failure.Body[:500]
+	}
+	var detail any
+	_ = json.Unmarshal(body.Detail, &detail)
+	switch detail := detail.(type) {
+	case string:
+		failure.Detail = strings.TrimSpace(detail)
+	case map[string]any:
+		message, _ := detail["message"].(string)
+		failure.Detail = strings.TrimSpace(message)
+	case nil:
+		failure.Detail = strings.TrimSpace(body.Error.Message)
+	}
+	return failure
+}
+
+func (e *HTTPError) Error() string {
+	if e.Challenge {
+		return "ChatGPT's Cloudflare check blocked the bridge; retrying"
+	}
+	var message string
+	switch e.Status {
+	case 401:
+		message = "ChatGPT authentication expired; reconnect in Beeper"
+	case 429:
+		message = "ChatGPT rate limit; delivery will retry after backoff"
+	default:
+		message = fmt.Sprintf("ChatGPT returned HTTP %d", e.Status)
+	}
+	if e.Detail != "" {
+		message += ": " + e.Detail
+	}
+	return message
+}
+
+type Client struct {
+	credentials        Credentials
+	Identity           Identity
+	http               *http.Client
+	rooms              map[string]bool
+	mu                 sync.RWMutex
+	authMu             sync.Mutex
+	PersistCredentials func(Credentials) error
+}
+
+func New(c Credentials, transport http.RoundTripper) (*Client, error) {
+	identity, err := c.Identity()
+	if err != nil {
+		return nil, err
+	}
+	return &Client{credentials: c, Identity: identity, http: &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, rooms: map[string]bool{}}, nil
+}
+func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	return c.doAt(ctx, "https://chatgpt.com/backend-api", method, path, body, out)
+}
+func (c *Client) doAt(ctx context.Context, origin, method, path string, body, out any) error {
+	waiting := time.Now()
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	ctx = context.WithValue(ctx, authWaitKey{}, time.Since(waiting))
+	if time.Until(c.Identity.Expires) < 5*time.Minute {
+		if err := c.refresh(ctx); err != nil {
+			return err
+		}
+	}
+	err := c.request(ctx, method, origin+path, body, out)
+	var authError *HTTPError
+	if errors.As(err, &authError) && authError.Status == 401 {
+		if err = c.refresh(ctx); err != nil {
+			return err
+		}
+		err = c.request(ctx, method, origin+path, body, out)
+	}
+	return err
+}
+func (c *Client) request(ctx context.Context, method, target string, body, out any) (resultErr error) {
+	var reader io.Reader
+	contentType := "application/json"
+	if raw, ok := body.(*multipartPayload); ok {
+		reader = bytes.NewReader(raw.data)
+		contentType = raw.contentType
+	} else if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return errors.New("invalid provider request")
+	}
+	ctx, trace := traceRequest(ctx, requestOperation(req.URL.Path, method))
+	req = req.WithContext(ctx)
+	defer func() { resultErr = trace.failure(resultErr) }()
+	req.Header.Set("Authorization", "Bearer "+c.credentials.AccessToken)
+	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
+	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
+	if req.URL.Host == "codex-cloud-backend.chatgpt.com" {
+		req.Header.Set("X-OpenAI-Product-Sku", "unknown")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.Join(ErrTransport, err)
+	}
+	defer resp.Body.Close()
+	trace.response(resp.Proto, resp.StatusCode)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		trace.stage("response_status")
+		failure := newHTTPError(resp)
+		failure.PrimaryUnavailable = resp.StatusCode == http.StatusNotFound && req.URL.Path == "/backend-api/tbo/primary" && failure.Detail == "Not Found"
+		return failure
+	}
+	if out == nil {
+		return nil
+	}
+	limit := int64(maxResponseBytes)
+	stream, streamed := out.(jsonStreamDecoder)
+	if streamed {
+		limit = maxStreamedResponseBytes
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: limit}
+	dec := json.NewDecoder(limited)
+	if streamed {
+		err = stream.decodeJSONStream(dec)
+	} else {
+		err = dec.Decode(out)
+	}
+	if err != nil {
+		return newSchemaError(resp, limited, limit, err)
+	}
+	return nil
+}
+
+const (
+	maxResponseBytes         = 4 << 20
+	maxStreamedResponseBytes = 64 << 20
+)
+
+type SchemaError struct {
+	Path          string
+	Status        int
+	ContentLength int64
+	BytesRead     int64
+	Truncated     bool
+	Cause         string
+	Field         string
+	Offset        int64
+	cause         error
+}
+
+func (e *SchemaError) Unwrap() error { return e.cause }
+
+func (e *SchemaError) Error() string {
+	return "unexpected ChatGPT response schema"
+}
+
+func newSchemaError(resp *http.Response, limited *io.LimitedReader, limit int64, err error) *SchemaError {
+	failure := &SchemaError{
+		cause:         err,
+		Path:          resp.Request.URL.Path,
+		Status:        resp.StatusCode,
+		ContentLength: resp.ContentLength,
+		BytesRead:     limit - limited.N,
+	}
+	if limited.N == 0 {
+		var next [1]byte
+		n, _ := resp.Body.Read(next[:])
+		failure.Truncated = n > 0
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &syntaxErr):
+		failure.Cause, failure.Offset = "syntax", syntaxErr.Offset
+	case errors.As(err, &typeErr):
+		failure.Cause, failure.Field, failure.Offset = "type "+typeErr.Value, typeErr.Field, typeErr.Offset
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		failure.Cause = "unexpected eof"
+	case errors.Is(err, io.EOF):
+		failure.Cause = "empty body"
+	default:
+		failure.Cause = fmt.Sprintf("%T", err)
+	}
+	return failure
+}
+func (c *Client) Credentials() Credentials {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return c.credentials
+}
+func (c *Client) Refresh(ctx context.Context) error {
+	waiting := time.Now()
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	ctx = context.WithValue(ctx, authWaitKey{}, time.Since(waiting))
+	return c.refresh(ctx)
+}
+func (c *Client) refresh(ctx context.Context) (resultErr error) {
+	ctx, trace := traceRequest(ctx, "session_refresh")
+	defer func() { resultErr = trace.failure(resultErr) }()
+	if c.credentials.SessionToken == "" {
+		trace.stage("local")
+		return &HTTPError{Status: 401}
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://chatgpt.com/api/auth/session?refresh=true&reason=token_expired", nil)
+	if err != nil {
+		return errors.New("cannot prepare ChatGPT renewal")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.credentials.AccessToken)
+	if current, err := c.credentials.Identity(); err == nil && current.Issued.Unix() > 0 {
+		req.Header.Set("X-OpenAI-Failed-Access-Token-Iat", strconv.FormatInt(current.Issued.Unix(), 10))
+	}
+	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
+	req.AddCookie(&http.Cookie{Name: "__Secure-next-auth.session-token", Value: c.credentials.SessionToken})
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return errors.Join(ErrTransport, err)
+	}
+	defer resp.Body.Close()
+	trace.response(resp.Proto, resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		trace.stage("response_status")
+		return fmt.Errorf("renewing the ChatGPT session: %w", newHTTPError(resp))
+	}
+	var session struct {
+		Access  string `json:"accessToken"`
+		Session string `json:"sessionToken"`
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: 65536}
+	if err := json.NewDecoder(limited).Decode(&session); err != nil {
+		return newSchemaError(resp, limited, 65536, err)
+	}
+	if session.Access == "" || session.Session == "" {
+		return &HTTPError{Status: 401}
+	}
+	updated := Credentials{AccessToken: session.Access, SessionToken: session.Session}
+	identity, err := updated.Identity()
+	if err != nil || identity.Account != c.Identity.Account || identity.User != c.Identity.User || time.Until(identity.Expires) < time.Minute {
+		return errors.New("ChatGPT renewal changed identity or returned expired access; reconnect the original account")
+	}
+	if c.PersistCredentials != nil {
+		if err = c.PersistCredentials(updated); err != nil {
+			return errors.New("could not persist renewed ChatGPT credentials; connector remains disconnected")
+		}
+	}
+	c.credentials = updated
+	c.Identity.Issued = identity.Issued
+	c.Identity.Expires = identity.Expires
+	return nil
+}
+func (c *Client) Discover(ctx context.Context) ([]Profile, error) {
+	var primary struct {
+		Selection *struct {
+			Thread    string `json:"thread_id"`
+			Aeon      string `json:"aeon_id"`
+			Room      string `json:"messaging_room_id"`
+			Available bool   `json:"available"`
+		} `json:"selection"`
+	}
+	if err := c.do(ctx, "GET", "/tbo/primary", nil, &primary); err != nil {
+		return nil, fmt.Errorf("finding the primary Dot: %w", err)
+	}
+	if primary.Selection == nil || !primary.Selection.Available {
+		return nil, ErrNoPrimaryDot
+	}
+	s := primary.Selection
+	var p Profile
+	if s.Thread == "" || s.Room == "" || s.Aeon == "" {
+		return nil, errors.New("primary Dot has incomplete identity")
+	}
+	if err := c.do(ctx, "GET", "/tbo/by-thread/"+url.PathEscape(s.Thread), nil, &p); err != nil {
+		return nil, fmt.Errorf("loading the Dot profile: %w", err)
+	}
+	if p.Status != "active" || p.ID != s.Aeon || p.Room != s.Room || (p.Thread != "" && p.Thread != s.Thread) {
+		return nil, errors.New("Dot profile identity mismatch")
+	}
+	return []Profile{p}, nil
+}
+func (c *Client) Verify(ctx context.Context, p Profile) (*Room, error) {
+	var r Room
+	if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(p.Room), nil, &r); err != nil {
+		return nil, fmt.Errorf("verifying the Dot room: %w", err)
+	}
+	if r.Type != "DM" || r.Source != "chatgpt:messaging" || r.ID != p.Room || r.Aeon != p.ID {
+		return nil, errors.New("room is not the discovered Dot room")
+	}
+	found := false
+	for _, m := range r.Members {
+		if m.Aeon == p.ID && m.ID != "" {
+			found = true
+		}
+	}
+	if !found {
+		return nil, errors.New("Dot room has no verified Dot member")
+	}
+	c.mu.Lock()
+	c.rooms[p.Room] = true
+	c.mu.Unlock()
+	if len(r.Latest) == 0 {
+		var baseline struct {
+			Items []struct {
+				ID      string    `json:"id"`
+				Created time.Time `json:"created_at"`
+			} `json:"items"`
+		}
+		if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(p.Room)+"/messages?limit=1", nil, &baseline); err != nil {
+			return nil, fmt.Errorf("reading the Dot message baseline: %w", err)
+		}
+		r.Latest = baseline.Items
+	}
+	return &r, nil
+}
+func (c *Client) Messages(ctx context.Context, room, after string) (*Page, error) {
+	c.mu.RLock()
+	verified := c.rooms[room]
+	c.mu.RUnlock()
+	if !verified {
+		return nil, errors.New("refusing unverified Dot room")
+	}
+	query := url.Values{"limit": {"32"}}
+	if after != "" {
+		query.Set("after", after)
+	}
+	var page Page
+	err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(room)+"/messages?"+query.Encode(), nil, &page)
+	return &page, err
+}
+func (c *Client) Send(ctx context.Context, room, text, requestID string, attachments []FileReference, replyTo string) (*Message, error) {
+	c.mu.RLock()
+	verified := c.rooms[room]
+	c.mu.RUnlock()
+	if !verified {
+		return nil, errors.New("refusing unverified Dot room")
+	}
+	body := struct {
+		Content struct {
+			Text        string          `json:"text"`
+			Attachments []FileReference `json:"attachments,omitempty"`
+		} `json:"content"`
+		Request     string       `json:"request_id"`
+		Idempotency string       `json:"idempotency_token"`
+		ReplyTo     *ReplyTarget `json:"reply_to,omitempty"`
+	}{Request: requestID, Idempotency: requestID}
+	body.Content.Text = text
+	body.Content.Attachments = attachments
+	if replyTo != "" {
+		body.ReplyTo = &ReplyTarget{MessageID: replyTo}
+	}
+	var m Message
+	err := c.do(ctx, "POST", "/messaging/rooms/"+url.PathEscape(room)+"/messages", body, &m)
+	if err == nil && (m.ID == "" || m.RequestID != requestID) {
+		err = errors.New("send response missing matching remote message identity; delivery unknown")
+	}
+	return &m, err
+}

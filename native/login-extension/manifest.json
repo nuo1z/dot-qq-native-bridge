@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "QQ Dot Native - Local Login",
+  "version": "0.1.1",
+  "description": "On your explicit click, send your ChatGPT web session to your one-time local QQ dot bridge importer.",
+  "permissions": ["cookies"],
+  "host_permissions": ["https://chatgpt.com/*", "http://127.0.0.1/*"],
+  "action": { "default_popup": "popup.html" },
+  "browser_specific_settings": {
+    "gecko": { "id": "qq-dot-native-login@local.invalid", "strict_min_version": "109.0" }
+  }
+}

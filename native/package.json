@@ -1,0 +1,12 @@
+{
+  "name": "dot-qq-native",
+  "version": "0.1.0-preview.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Existing QQ owner gateway with native web messaging to the existing ChatGPT dot",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "node main.js --run"
+  }
+}
