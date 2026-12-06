@@ -25,6 +25,7 @@ type Diagnostic struct {
 	AuthWaitMS         int64  `json:"auth_wait_ms"`
 	ConnectionObserved bool   `json:"connection_observed"`
 	ConnectionReused   bool   `json:"connection_reused"`
+	PoolRotated        bool   `json:"connection_pool_rotated,omitempty"`
 	ConnectionIdleMS   int64  `json:"connection_idle_ms"`
 	Protocol           string `json:"protocol"`
 	ContextState       string `json:"context_state"`

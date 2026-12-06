@@ -26,6 +26,7 @@ type Signal struct {
 	Type    string `json:"type"`
 	Payload struct {
 		Room      string  `json:"room_id"`
+		MessageID string  `json:"message_id"`
 		Typing    *bool   `json:"typing"`
 		Timestamp float64 `json:"timestamp"`
 		Source    struct {
@@ -33,8 +34,12 @@ type Signal struct {
 			Member string `json:"account_user_id"`
 		} `json:"source"`
 		Message struct {
+			ID     string `json:"id"`
 			Member string `json:"account_user_id"`
 		} `json:"message"`
+		RoomInfo struct {
+			ID string `json:"id"`
+		} `json:"room"`
 	} `json:"payload"`
 }
 
@@ -53,6 +58,18 @@ func (c *Client) RoomSignals(ctx context.Context, p Profile) (*Room, error) {
 		return nil, errors.New("Dot room signal identity changed")
 	}
 	return &room, nil
+}
+
+func (c *Client) MarkRead(ctx context.Context, room string, readAt time.Time) error {
+	c.mu.RLock()
+	verified := c.rooms[room]
+	c.mu.RUnlock()
+	if !verified {
+		return errors.New("refusing unverified Dot room")
+	}
+	return c.do(ctx, http.MethodPost, "/messaging/rooms/"+url.PathEscape(room)+"/read", struct {
+		ReadAt time.Time `json:"last_read_at"`
+	}{readAt.UTC()}, nil)
 }
 
 type StreamDisconnectedError struct {
@@ -128,7 +145,8 @@ func (c *Client) StreamSignals(ctx context.Context, handle func(Signal) error) e
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	dialCtx, trace := traceRequest(dialCtx, "stream_connect")
-	conn, response, err := websocket.Dial(dialCtx, endpoint.URL, &websocket.DialOptions{HTTPClient: &http.Client{Transport: c.http.Transport, CheckRedirect: c.http.CheckRedirect}})
+	client := c.httpClient()
+	conn, response, err := websocket.Dial(dialCtx, endpoint.URL, &websocket.DialOptions{HTTPClient: &http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect}})
 	if response != nil {
 		trace.response(response.Proto, response.StatusCode)
 	}
@@ -197,6 +215,9 @@ func (c *Client) StreamSignals(ctx context.Context, handle func(Signal) error) e
 			var signal Signal
 			if json.Unmarshal(frame.Payload, &signal) != nil {
 				continue
+			}
+			if signal.Payload.Room == "" {
+				signal.Payload.Room = signal.Payload.RoomInfo.ID
 			}
 			c.mu.RLock()
 			verified := c.rooms[signal.Payload.Room]

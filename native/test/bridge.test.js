@@ -68,6 +68,35 @@ test('attachment-only native messages omit synthetic markers but preserve real c
     }
   }
 });
+test('send preflight timeout retries the admitted QQ message with its original request ID after passive expiry', async t => {
+  const h=harness(t), original=h.dot.call, requests=[];
+  h.dot.call=async(op,args)=>{
+    if(op==='send'){
+      requests.push(args.request_id);
+      if(requests.length===1)throw Object.assign(Error('provider_unavailable'),{
+        code:'provider_unavailable',uncertain:true,diagnostic:{operation:'room_verify',kind:'deadline_exceeded'}
+      });
+    }
+    return original(op,args);
+  };
+  h.receive();await h.bridge.tick();
+  assert.equal(h.store.job('in:fixture-message-1').state,'pending');
+  h.advance(3600000);await h.bridge.tick();
+  assert.equal(h.store.job('in:fixture-message-1').state,'sent');
+  assert.deepEqual(requests,[requestId('fixture-message-1'),requestId('fixture-message-1')]);
+  assert.equal(h.messages.filter(m=>m.account_user_id==='human').length,1);
+});
+test('timeout awaiting the message POST acknowledgement stays uncertain',async t=>{
+  const h=harness(t),original=h.dot.call;let posts=0;
+  h.dot.call=async(op,args)=>{
+    if(op!=='send')return original(op,args);
+    posts++;
+    throw Object.assign(Error('provider_unavailable'),{code:'provider_unavailable',uncertain:true,
+      diagnostic:{operation:'send',kind:'deadline_exceeded'}});
+  };
+  h.receive();await h.bridge.tick();h.advance(3600000);await h.bridge.tick();
+  assert.equal(h.store.job('in:fixture-message-1').state,'uncertain');assert.equal(posts,1);
+});
 test('send acknowledgement loss is reconciled from native request ID without resending',async t=>{
   const h=harness(t);const original=h.dot.call;
   h.dot.call=async(op,args)=>{const result=await original(op,args);if(op==='send')throw Object.assign(new Error('lost'),{uncertain:true});return result;};
@@ -361,4 +390,29 @@ test('prolonged poll outage notifies owner once and then resumes preserved curso
  await h.bridge.tick();await h.bridge.tick();await h.bridge.tick();
  assert.equal(h.replies.filter(r=>r.text==='missed morning report').length,1);
  assert.equal(h.replies.length,3);assert.equal(h.bridge.pollStatus().dot_connected,true);
+});
+
+test('owner explicitly selects a delivered card once; a duplicate decision never becomes chat text', async t => {
+  const h=harness(t,{forwardUnsolicited:true});
+  const definition='f'.repeat(64);
+  h.answer({text:'Choose a color'},{qq_card:{definition,labels:['red','blue']}});
+  await h.bridge.tick();
+  const ref=h.replies.find(r=>r.text?.includes('/dot ')).text.match(/\/dot ([a-f0-9]{16})/)[1];
+  const calls=[];
+  const old=h.dot.call;
+  h.dot.call=async(op,args)=>{if(op==='decision'){calls.push(args);return true;}return old(op,args);};
+  h.receive({id:'one',content:'/dot '+ref+' 2'});h.receive({id:'two',content:'/dot '+ref+' 1'});
+  await h.bridge.tick();await h.bridge.tick();
+  assert.equal(calls.length,1);assert.equal(calls[0].number,2);assert.equal(calls[0].definition,definition);
+  assert.equal(h.calls.filter(c=>c.op==='send').length,0);
+});
+test('configured group events go exclusively to the MCP handler and never claim private attachments', t => {
+  const h=harness(t);
+  const payload={op:0,t:'GROUP_AT_MESSAGE_CREATE',d:{id:'group-test',content:'test'}};
+  const count=()=>h.store.get('SELECT count(*) n FROM native_jobs').n;
+  assert.equal(h.bridge.acceptQq(payload,'event'),undefined);
+  let seen=0;
+  h.bridge.groupEvents={acceptQq(event,replay){assert.equal(event,payload);assert.equal(replay,'event');seen++;return 'queued';}};
+  assert.equal(h.bridge.acceptQq(payload,'event'),'queued');
+  assert.equal(seen,1);assert.equal(count(),0);assert.equal(h.calls.length,0);
 });

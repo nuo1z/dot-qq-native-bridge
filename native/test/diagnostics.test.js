@@ -25,6 +25,17 @@ test('poll failure logs safe detail without changing outage timing or repeating 
   assert.doesNotMatch(JSON.stringify(logs),/private chat/);
 });
 
+test('connection rotation is logged even inside the normal failure log interval',()=>{
+  const logs=[];
+  const health=new PollHealth({store:{meta:()=>null,setMeta:()=>{}},clock:()=>1000,
+    log:(event,fields)=>logs.push({event,...fields}),notify:()=>true});
+  health.failed({diagnostic:valid});
+  health.failed({diagnostic:{...valid,connection_pool_rotated:true}});
+  assert.equal(logs.length,2);
+  assert.equal(logs[1].diagnostic.connection_pool_rotated,true);
+  assert.equal(logs[1].consecutive_failures,2);
+});
+
 test('stream diagnostics are sanitized and rate limited independently of polling',()=>{
   let now=100000;const logs=[];const log=makeStreamDiagnosticLogger(v=>logs.push(v),()=>now);
   log({...valid,operation:'stream_endpoint',body:'private'});log(valid);

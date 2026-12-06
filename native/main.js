@@ -17,7 +17,7 @@ import { safeDiagnostic, makeStreamDiagnosticLogger } from './diagnostics.js';
 const write = value => process.stdout.write(JSON.stringify(value) + '\n');
 const mode = process.argv[2];
 if (!['--check','--probe','--run','--status'].includes(mode)) {
-  write({ version: '0.1.0-preview.1', usage: 'node --env-file=/private/native.env native/main.js --check|--probe|--run|--status', started: false });
+  write({ version: '0.1.0-preview.2', usage: 'node --env-file=/private/native.env native/main.js --check|--probe|--run|--status', started: false });
 } else {
   let dot, store, gateway, release, compatibility;
   let interrupted = false;
@@ -60,14 +60,21 @@ if (!['--check','--probe','--run','--status'].includes(mode)) {
         if (process.env.NATIVE_RETAIN_MCP === '1') {
           const legacy = readConfig(process.env);
           if (legacy.authMode !== 'tunnel-service' || legacy.tunnelServiceOperation !== 'live' || legacy.dbPath === settings.config.dbPath) throw new Error('invalid_compat_configuration');
-          compatibility = await startMcpCompatibility(legacy, { gateway, nativeStatus:()=>bridge.pollStatus() });
+          compatibility = await startMcpCompatibility(legacy, { gateway, resumeGroupQueue: !!store.meta('mcp_group_queue'), nativeStatus:()=>bridge.pollStatus() });
+          if (legacy.interaction?.groups?.some(rule => rule.enabled)) {
+            bridge.groupEvents = compatibility.app.bridge;
+            store.setMeta('mcp_group_queue', true);
+          }
           write({ event: 'mcp_tools_preserved', native_input: true });
         }
         await gateway.start();
         let nextPoll = 0;
         while (!interrupted) {
           if (wake || Date.now() >= nextPoll || store.next('stage', Date.now()) || store.next('in', Date.now()) || store.next('out', Date.now())) {
-            wake = false; await bridge.tick(); nextPoll = Date.now() + 3000;
+            const poll = wake || Date.now() >= nextPoll;
+            wake = false;
+            await bridge.tick({poll});
+            if (poll) nextPoll = Date.now() + (bridge.pollStatus().dot_poll_failures ? 3000 : 30000);
           }
           await delay(100);
         }
@@ -76,7 +83,7 @@ if (!['--check','--probe','--run','--status'].includes(mode)) {
     }
   } catch (error) {
     // Never log the raw exception: provider errors may contain account content.
-    write({ event: 'native_stopped', reason: ['login_required','provider_unavailable'].includes(error?.code) ? error.code : error?.code === 'ENOENT' ? 'required_file_missing' : 'configuration_login_or_lock_failed', diagnostic:safeDiagnostic(error?.diagnostic) });
+    write({ event: 'native_stopped', reason: ['login_required','no_dot','provider_unavailable'].includes(error?.code) ? error.code : error?.code === 'ENOENT' ? 'required_file_missing' : 'configuration_login_or_lock_failed', diagnostic:safeDiagnostic(error?.diagnostic) });
     process.exitCode = 1;
   } finally {
     interrupted = true;

@@ -4,6 +4,7 @@ import { QqGateway } from '../src/gateway.js';
 import { BridgeError, hash } from '../src/common.js';
 import { sourceReplyName } from '../src/qq-media.js';
 import { AttachmentInbox } from './attachments.js';
+import { requestId } from './store.js';
 import { PollHealth } from './poll-health.js';
 import { safeDiagnostic } from './diagnostics.js';
 import { OutboundRejection } from '@dot-bridge/core/channels/outbound.js';
@@ -48,7 +49,15 @@ export class NativeBridge {
     }
   }
   acceptQq(payload, replay, checkpoint) {
-    const now = this.clock(); let message;
+    const now = this.clock();
+    if (payload?.t === 'GROUP_AT_MESSAGE_CREATE') {
+      // The configured MCP handler owns group routing, authorization and replies.
+      // Keep every group outside the private web conversation and attachment inbox.
+      const result = this.groupEvents?.acceptQq(payload, replay);
+      if (checkpoint) this.store.saveGatewayCheckpoint(checkpoint, now);
+      return result;
+    }
+    let message;
     try { message = incomingMessage(payload, this.config, now); }
     finally { this.logAttachmentSources(payload, message); }
     // The legacy MCP parser uses a text marker for attachment-only messages.
@@ -61,6 +70,23 @@ export class NativeBridge {
         if (!this.store.capacity()) throw new BridgeError('Native queue full', { status: 503 });
         const recent = this.store.get("SELECT count(*) n FROM native_jobs WHERE direction IN ('in','stage','control') AND created>?", now - 60000).n;
         if (recent >= this.config.inboundPerMinute) throw new BridgeError('Native rate limited', { status: 429 });
+        if (!message.groupOpenid && !message.attachments?.length && /^\/dot(?:\s|$)/i.test(message.text)) {
+          const match = /^\/dot ([a-f0-9]{16}) ([1-9]\d?)$/i.exec(message.text.trim());
+          const target = match && this.store.meta('card:' + match[1].toLowerCase());
+          const cardJob = target && this.store.job('out:' + target);
+          const card = cardJob?.payload?.message?.qq_card;
+          const number = Number(match?.[2]);
+          if (cardJob?.state === 'sent' && card && number <= card.labels.length && !this.store.meta('decision:' + target)) {
+            this.store.setMeta('decision:' + target, message.id);
+            this.store.add('in:'+message.id,'in',{message, decision:{target,definition:card.definition,number}},now);
+          } else {
+            this.store.add('in:'+message.id,'control',{message},now);
+            this.store.state('in:'+message.id,'consumed');
+            this.attachments.notice('invalid:'+message.id,message,'这张确认卡不可用，或选项已经提交。请核对卡片编号和选项。');
+          }
+          if(checkpoint)this.store.saveGatewayCheckpoint(checkpoint,now);
+          return true;
+        }
         const direction = this.attachments.ingest(message);
         this.log('qq_accepted', { message: hash(message.id), attachment_count: message.attachments?.length ?? 0, direction });
       }
@@ -68,7 +94,7 @@ export class NativeBridge {
       return !!message;
     });
   }
-  async tick() {
+  async tick({poll = true} = {}) {
     if (this.busy || !this.connected) return;
     this.busy = true;
     try {
@@ -76,12 +102,16 @@ export class NativeBridge {
       // Text is submitted immediately; attachment-only inputs await real text.
       const incoming = this.store.next('in', this.clock());
       if (incoming) await this.deliverIn(incoming);
-      try { await this.poll(); this.pollHealth.succeeded(); } catch(error) { this.pollHealth.failed(error); }
+      if (poll || incoming) try { await this.poll(); this.pollHealth.succeeded(); } catch(error) { this.pollHealth.failed(error); }
       const outgoing = this.store.next('out', this.clock());
       if (outgoing) await this.deliverOut(outgoing);
     } finally { this.busy = false; }
   }
-  failure(job, error) {
+  failure(job, error, operation = null) {
+    // The sidecar verifies room membership before submitting the message POST.
+    const verifyTimedOut = operation === 'send' && job.direction === 'in' &&
+      error?.code === 'provider_unavailable' && error.diagnostic?.operation === 'room_verify' &&
+      ['deadline_exceeded', 'timeout'].includes(error.diagnostic.kind);
     const outgoing = job.direction === 'out';
     const rejected = outgoing && !error?.uncertain && (error instanceof OutboundRejection ||
       ['QQ send rejected', 'QQ media upload rejected'].includes(error?.message));
@@ -90,11 +120,12 @@ export class NativeBridge {
     const safeRetry = outgoing && !error?.uncertain && (error?.retryable ||
       ['QQ passive reply window expired', 'QQ media reply binding or uploaded file expired'].includes(error?.message));
     const sending = this.store.job(job.id)?.state === 'sending';
-    const uncertain = sending && !rejected && !safeRetry;
+    const uncertain = sending && !rejected && !safeRetry && !verifyTimedOut;
     if (uncertain) this.store.state(job.id, 'uncertain', 'delivery_unknown');
     else if (rejected) this.store.state(job.id, 'failed', 'qq_rejected');
     else if (job.attempts >= 4) this.store.state(job.id, 'failed', 'delivery_failed');
-    else this.store.run("UPDATE native_jobs SET state='pending',attempts=attempts+1,next_at=?,error='retry_wait' WHERE id=?", this.clock() + 1000 * 2 ** job.attempts, job.id);
+    else this.store.run("UPDATE native_jobs SET state='pending',attempts=attempts+1,next_at=?,error=? WHERE id=?",
+      this.clock() + 1000 * 2 ** job.attempts, verifyTimedOut ? 'room_verify_timeout' : 'retry_wait', job.id);
     if (job.direction==='in' && job.payload.stagedIds?.length && this.store.job(job.id)?.state==='failed') {
       this.attachments.complete(job.payload);
       this.attachments.notice('send-failed:'+job.id,job.payload.message,'附件和说明未能发送给 dot，请重新上传附件并发送说明。');
@@ -105,6 +136,16 @@ export class NativeBridge {
     const started = this.clock();
     try {
       const p = job.payload;
+      if(p.decision) {
+        this.store.state(job.id,'sending');
+        try {
+          await this.dot.call('decision',{...p.decision,request_id:requestId(p.message.id)});
+          this.store.state(job.id,'sent'); this.attachments.notice('decision:'+job.id,p.message,'选择已提交给 dot。');
+        } catch(error) {
+          this.store.state(job.id,error.code==='decision_closed'?'failed':'uncertain');
+          this.attachments.notice('decision:'+job.id,p.message,'这次选择未能确认，请到原 dot 查看状态。');
+        } return;
+      }
       const staged = this.attachments.resolve(p);
       if (staged.waiting) {this.store.run('UPDATE native_jobs SET next_at=? WHERE id=?',this.clock()+1000,job.id);return;}
       if (staged.failed) {
@@ -124,7 +165,12 @@ export class NativeBridge {
         } finally { file.bytes.fill(0); }
       }
       this.store.state(job.id, 'sending');
-      const sent = await this.dot.call('send', { text: p.message.text, request_id: p.request, attachments: p.files });
+      let sent;
+      try {
+        sent = await this.dot.call('send', { text: p.message.text, request_id: p.request, attachments: p.files });
+      } catch (error) {
+        return this.failure(job, error, 'send');
+      }
       this.store.state(job.id, 'sent', null, sent.id);
       this.attachments.complete(p);
       this.log('dot_sent', { message: hash(p.message.id), elapsed_ms: this.clock() - started });
@@ -160,6 +206,7 @@ export class NativeBridge {
               if (row) context = this.store.job(row.id).payload.message;
               else context = null; // Never attach an unrelated web conversation to a QQ reply.
             }
+            if (m.qq_card && (context || this.config.forwardUnsolicited)) this.store.setMeta('card:'+hash(m.id+':'+m.qq_card.definition).slice(0,16), m.id);
             if (context || this.config.forwardUnsolicited) this.store.add('out:' + m.id, 'out', { message: m, context, index: 0 }, this.clock());
           }
           this.store.run('INSERT INTO native_seen VALUES (?)', m.id);
@@ -187,7 +234,12 @@ export class NativeBridge {
       if (attachment.type === 'file' && attachment.file_id) result.push({ file: attachment.file_id });
       else result.push({ text: '[dot 发来了任务卡片或暂不支持的附件，请在 ChatGPT 查看。]' });
     }
-    if (message.content?.elicitation) result.push({ text: '[dot 需要你的确认，请打开原 ChatGPT 对话处理。]' });
+    if(message.qq_card) {
+      const c=message.qq_card;
+      const ref=hash(message.id+':'+c.definition).slice(0,16);
+      const lines=c.labels.map((label,i)=>(i+1)+'. '+label);
+      result.push({text:[c.summary,...lines,'回复 /dot '+ref+' 序号 来选择。'].filter(Boolean).join('\n')});
+    } else if (message.content?.elicitation) result.push({ text: '[dot 需要你的确认，请打开原 ChatGPT 对话处理。]' });
     return result;
   }
   async sendText(context,text,seq,job,index) {

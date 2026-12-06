@@ -18,6 +18,9 @@ import (
 // Private parent/child pipes only: no listening port, credentials in arguments,
 // arbitrary URL endpoint or provider error bodies in diagnostics.
 type request struct {
+	Target      string                  `json:"target"`
+	Definition  string                  `json:"definition"`
+	Number      int                     `json:"number"`
 	ID          int                     `json:"id"`
 	Op          string                  `json:"op"`
 	Credentials chatgpt.Credentials     `json:"credentials"`
@@ -52,7 +55,17 @@ func failure(err error, op string) map[string]any {
 		}
 	}
 	// Never automatically retry a mutating request after an ambiguous outcome.
-	return map[string]any{"code": code, "status": status, "uncertain": op == "send" || op == "upload", "diagnostic": chatgpt.DiagnosticFor(err)}
+	var renewal *chatgpt.RenewalError
+	if errors.As(err, &renewal) {
+		code = "login_required"
+	}
+	if h != nil && h.PrimaryUnavailable {
+		code = "no_dot"
+	}
+	if errors.Is(err, errStale) {
+		code = "decision_closed"
+	}
+	return map[string]any{"code": code, "status": status, "uncertain": op == "send" || op == "upload" || op == "decision", "diagnostic": chatgpt.DiagnosticFor(err)}
 }
 func (s *service) call(ctx context.Context, r request) (any, error) {
 	if r.Op == "init" {
@@ -87,6 +100,9 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := api.LoadLatest(ctx, room); err != nil {
+			return nil, err
+		}
 		owner := false
 		dotMember := ""
 		for _, m := range room.Members {
@@ -105,8 +121,11 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 		s.cancel = cancel
 		go func() {
 			var lastFailure time.Time
+			backoff := time.Second
 			for streamCtx.Err() == nil {
+				s.emit(map[string]any{"event": "wake"})
 				err := api.StreamSignals(streamCtx, func(signal chatgpt.Signal) error {
+					backoff = time.Second
 					if signal.Payload.Room == p.Room {
 						s.emit(map[string]any{"event": "wake"})
 					}
@@ -119,7 +138,8 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 				select {
 				case <-streamCtx.Done():
 					return
-				case <-time.After(5 * time.Second):
+				case <-time.After(backoff):
+					backoff = min(backoff*2, time.Minute)
 				}
 			}
 		}()
@@ -137,7 +157,17 @@ func (s *service) call(ctx context.Context, r request) (any, error) {
 	}
 	switch r.Op {
 	case "messages":
-		return s.api.Messages(ctx, s.profile.Room, r.After)
+		page, err := s.api.Messages(ctx, s.profile.Room, r.After)
+		if err != nil {
+			return nil, err
+		}
+		out := cardPage{Next: page.Next, Prev: page.Prev, Items: make([]cardMessage, 0, len(page.Items))}
+		for _, m := range page.Items {
+			out.Items = append(out.Items, cardMessage{m, describe(&m)})
+		}
+		return out, nil
+	case "decision":
+		return s.decide(ctx, r)
 	case "send":
 		if r.RequestID == "" || len(r.Text) > 40000 || len(r.Attachments) > 10 {
 			return nil, errors.New("invalid message")

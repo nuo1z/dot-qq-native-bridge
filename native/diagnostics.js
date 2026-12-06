@@ -7,7 +7,7 @@ const LABELS = {
   context_state: new Set(['none','deadline_exceeded','canceled'])
 };
 const TIMINGS = ['elapsed_ms','stage_elapsed_ms','auth_wait_ms','connection_idle_ms'];
-const FLAGS = ['connection_observed','connection_reused','stream_ping_failed','stream_subscribed'];
+const FLAGS = ['connection_observed','connection_reused','connection_pool_rotated','stream_ping_failed','stream_subscribed'];
 
 export function safeDiagnostic(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;

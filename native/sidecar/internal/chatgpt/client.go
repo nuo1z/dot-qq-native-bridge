@@ -15,6 +15,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"maps"
+	"slices"
 )
 
 type Credentials struct {
@@ -78,38 +81,100 @@ func (p Profile) DisplayName() string {
 }
 
 type Message struct {
-	ID                 string                   `json:"id"`
-	Created            time.Time                `json:"created_at"`
-	Updated            time.Time                `json:"updated_at"`
-	Sender             string                   `json:"account_user_id"`
-	RequestID          string                   `json:"request_id"`
-	Deleted            *time.Time               `json:"deleted_at"`
-	Threads            map[string]*ThreadStatus `json:"-"`
-	Reactions          map[string]string        `json:"reactions"`
-	ReplyTo            *ReplyTarget             `json:"reply_to,omitempty"`
-	ReplyRootMessageID string                   `json:"reply_root_message_id,omitempty"`
-	Content            struct {
-		Text        string            `json:"text"`
-		Attachments []json.RawMessage `json:"attachments"`
-		Elicitation *Elicitation      `json:"elicitation,omitempty"`
-	} `json:"content"`
+	ID                 string                     `json:"id"`
+	Created            time.Time                  `json:"created_at"`
+	Updated            time.Time                  `json:"updated_at"`
+	Sender             string                     `json:"account_user_id"`
+	RequestID          string                     `json:"request_id"`
+	Deleted            *time.Time                 `json:"deleted_at"`
+	Threads            map[string]*ThreadStatus   `json:"-"`
+	Reactions          map[string]string          `json:"reactions"`
+	ReplyTo            *ReplyTarget               `json:"reply_to,omitempty"`
+	ReplyRootMessageID string                     `json:"reply_root_message_id,omitempty"`
+	Metadata           map[string]json.RawMessage `json:"message_metadata,omitempty"`
+	Content            MessageContent             `json:"content"`
 }
+type MessageContent struct {
+	Text        string            `json:"text"`
+	Attachments []json.RawMessage `json:"attachments"`
+	Elicitation *Elicitation      `json:"elicitation,omitempty"`
+	Unknown     []string          `json:"-"`
+}
+
+func (c *MessageContent) UnmarshalJSON(data []byte) error {
+	type content MessageContent
+	if err := json.Unmarshal(data, (*content)(c)); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	unknown := map[string]json.RawMessage{}
+	for key, value := range fields {
+		if key != "text" && key != "attachments" && key != "elicitation" && string(value) != "null" {
+			unknown[key] = value
+		}
+	}
+	c.Unknown = slices.Sorted(maps.Keys(unknown))
+	return nil
+}
+
 type Room struct {
 	Type         string        `json:"type"`
 	Source       string        `json:"app_source"`
 	ID           string        `json:"id"`
 	Aeon         string        `json:"aeon_id"`
 	ReadReceipts []ReadReceipt `json:"read_receipts"`
-	Members      []struct {
-		ID   string `json:"account_user_id"`
-		Aeon string `json:"aeon_id"`
-		Name string `json:"name"`
-	} `json:"members"`
-	Latest []struct {
+	Members      []RoomMember  `json:"members"`
+	Latest       []struct {
 		ID      string    `json:"id"`
 		Created time.Time `json:"created_at"`
 	} `json:"latest_messages"`
 }
+type RoomMember struct {
+	ID           string `json:"account_user_id"`
+	Aeon         string `json:"aeon_id"`
+	Name         string `json:"name"`
+	AvatarURL    string `json:"avatar_url"`
+	AvatarFileID string `json:"avatar_file_id"`
+}
+
+func (r *Room) Member(id string) RoomMember {
+	for _, member := range r.Members {
+		if member.ID == id {
+			return member
+		}
+	}
+	return RoomMember{}
+}
+
+func (m RoomMember) AvatarID() string {
+	if m.AvatarFileID != "" {
+		return m.AvatarFileID
+	}
+	u, err := url.Parse(m.AvatarURL)
+	if err != nil {
+		return m.AvatarURL
+	}
+	switch {
+	case strings.HasSuffix(u.Hostname(), ".oaiusercontent.com"):
+		u.RawQuery = ""
+	case u.Hostname() == "chatgpt.com":
+		u.RawQuery = url.Values{"id": u.Query()["id"]}.Encode()
+	}
+	u.Fragment = ""
+	return u.String()
+}
+
+func (m RoomMember) AvatarContentMayChange() bool {
+	host := m.AvatarURL
+	if u, err := url.Parse(m.AvatarURL); err == nil {
+		host = u.Hostname()
+	}
+	return m.AvatarFileID == "" && (host == "gravatar.com" || strings.HasSuffix(host, ".gravatar.com"))
+}
+
 type Page struct {
 	Items []Message `json:"items"`
 	Next  string    `json:"next_cursor"`
@@ -120,6 +185,17 @@ var (
 	ErrTransport    = errors.New("ChatGPT transport failed")
 	ErrNoPrimaryDot = errors.New("no available primary Dot; select an existing Dot in ChatGPT")
 )
+
+type RenewalError struct {
+	AccountChanged bool
+	UserChanged    bool
+	Unreadable     bool
+	ExpiresIn      time.Duration
+}
+
+func (e *RenewalError) Error() string {
+	return "ChatGPT renewal changed identity or returned expired access; reconnect the original account"
+}
 
 type HTTPError struct {
 	Status             int
@@ -188,6 +264,8 @@ type Client struct {
 	credentials        Credentials
 	Identity           Identity
 	http               *http.Client
+	pollHeaderTimeouts int
+	lastPoolRotation   time.Time
 	rooms              map[string]bool
 	mu                 sync.RWMutex
 	authMu             sync.Mutex
@@ -205,6 +283,21 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	return c.doAt(ctx, "https://chatgpt.com/backend-api", method, path, body, out)
 }
 func (c *Client) doAt(ctx context.Context, origin, method, path string, body, out any) error {
+	err := c.attempt(ctx, origin, method, path, body, out)
+	var httpErr *HTTPError
+	if method != http.MethodGet || !errors.As(err, &httpErr) || httpErr.Status < http.StatusBadGateway || httpErr.Status > http.StatusGatewayTimeout {
+		return err
+	}
+	timer := time.NewTimer(unavailableReadRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return err
+	case <-timer.C:
+	}
+	return c.attempt(ctx, origin, method, path, body, out)
+}
+func (c *Client) attempt(ctx context.Context, origin, method, path string, body, out any) error {
 	waiting := time.Now()
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
@@ -241,9 +334,16 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
 	if err != nil {
 		return errors.New("invalid provider request")
 	}
-	ctx, trace := traceRequest(ctx, requestOperation(req.URL.Path, method))
+	operation := requestOperation(req.URL.Path, method)
+	ctx, trace := traceRequest(ctx, operation)
 	req = req.WithContext(ctx)
-	defer func() { resultErr = trace.failure(resultErr) }()
+	client := c.httpClient()
+	defer func() {
+		resultErr = trace.failure(resultErr)
+		if operation == "messages" {
+			c.observePoll(client, resultErr)
+		}
+	}()
 	req.Header.Set("Authorization", "Bearer "+c.credentials.AccessToken)
 	req.Header.Set("ChatGPT-Account-Id", c.Identity.Account)
 	req.Header.Set("X-OpenAI-Expected-Account-Id", c.Identity.Account)
@@ -252,7 +352,7 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
 	if req.URL.Host == "codex-cloud-backend.chatgpt.com" {
 		req.Header.Set("X-OpenAI-Product-Sku", "unknown")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -289,8 +389,9 @@ func (c *Client) request(ctx context.Context, method, target string, body, out a
 }
 
 const (
-	maxResponseBytes         = 4 << 20
-	maxStreamedResponseBytes = 64 << 20
+	maxResponseBytes          = 4 << 20
+	maxStreamedResponseBytes  = 64 << 20
+	unavailableReadRetryDelay = time.Second
 )
 
 type SchemaError struct {
@@ -369,7 +470,7 @@ func (c *Client) refresh(ctx context.Context) (resultErr error) {
 	}
 	req.Header.Set("User-Agent", "BeeperDotsBridge/0.1")
 	req.AddCookie(&http.Cookie{Name: "__Secure-next-auth.session-token", Value: c.credentials.SessionToken})
-	resp, err := c.http.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return errors.Join(ErrTransport, err)
 	}
@@ -392,8 +493,17 @@ func (c *Client) refresh(ctx context.Context) (resultErr error) {
 	}
 	updated := Credentials{AccessToken: session.Access, SessionToken: session.Session}
 	identity, err := updated.Identity()
-	if err != nil || identity.Account != c.Identity.Account || identity.User != c.Identity.User || time.Until(identity.Expires) < time.Minute {
-		return errors.New("ChatGPT renewal changed identity or returned expired access; reconnect the original account")
+	if err != nil {
+		return &RenewalError{Unreadable: true}
+	}
+	sameValidToken := identity.Account == c.Identity.Account && identity.User == c.Identity.User && time.Until(identity.Expires) > 0 &&
+		(session.Access == c.credentials.AccessToken || !identity.Expires.After(c.Identity.Expires))
+	if !sameValidToken && (identity.Account != c.Identity.Account || identity.User != c.Identity.User || time.Until(identity.Expires) < time.Minute) {
+		return &RenewalError{
+			AccountChanged: identity.Account != c.Identity.Account,
+			UserChanged:    identity.User != c.Identity.User,
+			ExpiresIn:      time.Until(identity.Expires),
+		}
 	}
 	if c.PersistCredentials != nil {
 		if err = c.PersistCredentials(updated); err != nil {
@@ -453,19 +563,23 @@ func (c *Client) Verify(ctx context.Context, p Profile) (*Room, error) {
 	c.mu.Lock()
 	c.rooms[p.Room] = true
 	c.mu.Unlock()
-	if len(r.Latest) == 0 {
-		var baseline struct {
-			Items []struct {
-				ID      string    `json:"id"`
-				Created time.Time `json:"created_at"`
-			} `json:"items"`
-		}
-		if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(p.Room)+"/messages?limit=1", nil, &baseline); err != nil {
-			return nil, fmt.Errorf("reading the Dot message baseline: %w", err)
-		}
-		r.Latest = baseline.Items
-	}
 	return &r, nil
+}
+func (c *Client) LoadLatest(ctx context.Context, r *Room) error {
+	if len(r.Latest) > 0 {
+		return nil
+	}
+	var baseline struct {
+		Items []struct {
+			ID      string    `json:"id"`
+			Created time.Time `json:"created_at"`
+		} `json:"items"`
+	}
+	if err := c.do(ctx, "GET", "/messaging/rooms/"+url.PathEscape(r.ID)+"/messages?limit=1", nil, &baseline); err != nil {
+		return fmt.Errorf("reading the Dot message baseline: %w", err)
+	}
+	r.Latest = baseline.Items
+	return nil
 }
 func (c *Client) Messages(ctx context.Context, room, after string) (*Page, error) {
 	c.mu.RLock()

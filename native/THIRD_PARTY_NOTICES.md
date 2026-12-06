@@ -7,13 +7,15 @@ the notices and meet the applicable AGPL source-availability obligations.
 
 * Native dot protocol implementation: Copyright (c) 2026 Beeper,
   https://github.com/beeper/chatgpt-dots, commit
-  `7defec2b081d1cdb5a4625648e247969dc052fd8`, AGPL-3.0.
+  `303fe7d199445b1a18bcf10b307ea48ee0180c8b`, AGPL-3.0.
   The protocol sources in `sidecar/internal/chatgpt/` derive from this revision.
   Local changes as of 2026-11-18 include HTTP and stream diagnostics in
   `client.go` and `signals.go`, diagnostic helpers and additional tests.
+  On 2026-11-23 the client gained connection-pool recovery for stalled HTTP/2
+  message reads. Stream, avatar and download requests share the replacement pool.
   The Go command wrapping this package and the Node native integration are local code.
 * QQ gateway, media handling, encrypted storage and shared process locking:
-  parent [dot-qq-bridge](https://github.com/Arcueid77/dot-qq-bridge) v0.9.1,
+  parent [dot-qq-bridge](https://github.com/Arcueid77/dot-qq-bridge) v0.10.2,
   Arcueid77, MIT. Local changes include subscription renewal, compatibility
   readiness, and QQ Markdown and media delivery.
 * Go dependencies: github.com/coder/websocket and

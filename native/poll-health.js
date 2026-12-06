@@ -22,10 +22,11 @@ export class PollHealth {
     if(!this.outage) {
       this.outage={since:now,notified:false};this.store.setMeta('poll_outage',this.outage);
     }
-    if(this.lastLog===null||now-this.lastLog>=60000) {
+    const diagnostic=safeDiagnostic(error?.diagnostic);
+    if(diagnostic?.connection_pool_rotated===true||this.lastLog===null||now-this.lastLog>=60000) {
       this.log('dot_poll_failed',{reason:this.reason,
         http_status:Number.isSafeInteger(error?.status)&&error.status>=100&&error.status<=599?error.status:null,
-        diagnostic:safeDiagnostic(error?.diagnostic),
+        diagnostic,
         consecutive_failures:this.failures,outage_ms:Math.max(0,now-this.outage.since)});
       this.lastLog=now;
     }

@@ -1,24 +1,34 @@
 import { BridgeError, plainText, string, timestamp } from './common.js';
 import { incomingMedia, validateQqMedia,prepareQqUpload } from './qq-media.js';
 import {OutboundRejection} from '@dot-bridge/core/channels/outbound.js';
+import {createHash} from 'node:crypto';
+import {qqRoute, qqDestination} from './qq-routing.js';
 
 export function incomingMessage(payload, config, now) {
   if (!config.ownerOpenid || !config.principal || config.authMode === 'deny') throw new BridgeError('Owner binding is not configured', { status: 503 });
-  if (payload.op !== 0 || payload.t !== 'C2C_MESSAGE_CREATE') return null;
+  if (payload.op !== 0 || !['C2C_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE'].includes(payload.t)) return null;
+  const group = payload.t === 'GROUP_AT_MESSAGE_CREATE';
+  if (group && !config.interaction?.groups?.some(rule => rule.enabled)) return null;
   const data = payload.d;
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new BridgeError('Invalid QQ message');
-  if (data.author?.user_openid !== config.ownerOpenid) throw new BridgeError('QQ identity is not allowlisted', { status: 403 });
+  const owner = group ? data.author?.member_openid : data.author?.user_openid;
+  if (!owner || (!group && owner !== config.ownerOpenid)) throw new BridgeError('QQ identity is not allowlisted', { status: 403 });
+  if (group) { string(owner, 256); string(data.group_openid, 256); }
   if (data.author.bot === true || (data.message_type !== undefined && data.message_type !== 0) ||
       data.ark_data || (data.msg_elements !== undefined && (!Array.isArray(data.msg_elements) || data.msg_elements.length)) ||
-      data.group_openid || data.guild_id || data.channel_id) return null;
+      (!group && data.group_openid) || data.guild_id || data.channel_id) return null;
   const attachments = incomingMedia(data.attachments);
   if (attachments === null) return null;
   const text = attachments.length && (data.content === undefined || (typeof data.content === 'string' && !data.content.trim())) ? attachments.map(item=>({audio:'[语音]',image:'[图片]',file:'[文件]'}[item.type])).join('') : data.content;
   string(data.id, 256); string(payload.id, 256); plainText(text);
   const occurred = timestamp(data.timestamp);
   if (occurred > now + 30000 || occurred + config.replyTtlMs <= now) throw new BridgeError('QQ message is too old or in the future');
-  return { id: data.id, sourceEventId: payload.id, owner: data.author.user_openid,
+  const message = { id: group ? 'group_' + createHash('sha256').update(JSON.stringify([data.group_openid, data.id])).digest('hex') : data.id,
+    sourceEventId: payload.id, owner,
+    ...(group ? {groupOpenid: data.group_openid, providerMessageId: data.id, botMentioned: true} : {}),
     text, ...(data.message_reference&&typeof data.message_reference.message_id==='string'&&data.message_reference.message_id.length<=256&&!/[\x00-\x1f\x7f]/u.test(data.message_reference.message_id)?{quoteId:data.message_reference.message_id}:{}), ...(attachments.length ? { attachments } : {}), timestamp: data.timestamp, expires: occurred + config.replyTtlMs };
+  if (!qqRoute(config, message)) throw new BridgeError('QQ conversation is not allowlisted', {status: 403});
+  return message;
 }
 
 // One token cache is shared by passive replies and optional Gateway discovery.
@@ -70,6 +80,9 @@ export function createQqClient(config, send, clock = Date.now) {
   }
   function clearToken() { token = undefined; expires = 0; }
   async function sendBody(message, body, { authorize = () => {}, stream = false, streamId, typing = false } = {}) {
+    if (message.groupOpenid && (stream || typing)) throw new BridgeError('QQ group replies use ordinary messages.');
+    const destination = qqDestination(config, message);
+    if (message.providerMessageId && body.msg_id === message.id) body = {...body, msg_id: message.providerMessageId};
     authorize();
     const accessToken = await getToken();
     // Recheck the passive deadline after token refresh, immediately before the send.
@@ -77,7 +90,7 @@ export function createQqClient(config, send, clock = Date.now) {
     authorize();
     let response;
     try {
-      response = await send(`${apiOrigin}/v2/users/${encodeURIComponent(message.owner)}/${stream ? 'stream_messages' : 'messages'}`, {
+      response = await send(`${apiOrigin}/v2/${destination}/${stream ? 'stream_messages' : 'messages'}`, {
         purpose: 'provider', hosts: [new URL(apiOrigin).hostname], headers: { 'Authorization': `QQBot ${accessToken}`, 'Content-Type': 'application/json', 'X-Bot-Appid': config.qqAppId },
         body: Buffer.from(JSON.stringify(body)), beforeConnect: authorize
       });
@@ -156,22 +169,22 @@ export function createQqClient(config, send, clock = Date.now) {
       event_id: message.id, msg_id: message.id, msg_seq: msgSeq, index, ...(streamId ? { stream_msg_id: streamId } : {}) }, { authorize, stream: true, streamId });
   }
   async function uploadMedia(message,plan,{authorize=()=>{}}={}) {
-    if(message?.owner!==config.ownerOpenid||typeof message.id!=='string'||!message.id||message.expires<=clock())throw new BridgeError('QQ media reply binding is invalid');
-    return uploadOwnerFile(plan, {authorize, deadline:message.expires, validationId:message.id});
+    if(!qqRoute(config,message)||typeof message.id!=='string'||!message.id||message.expires<=clock())throw new BridgeError('QQ media reply binding is invalid');
+    return uploadFile(plan, {destination:qqDestination(config,message),authorize, deadline:message.expires, validationId:message.id});
   }
   async function uploadOwnerMedia(plan,{authorize,idempotencyKey}={}) {
     validateOwnerNotification(idempotencyKey,authorize);
     // Local byte validation only; this identifier is never a QQ reply context.
-    return uploadOwnerFile(plan,{authorize,deadline:null,validationId:idempotencyKey});
+    return uploadFile(plan,{destination:'users/'+encodeURIComponent(config.ownerOpenid),authorize,deadline:null,validationId:idempotencyKey});
   }
-  async function uploadOwnerFile(plan,{authorize,deadline,validationId}) {
+  async function uploadFile(plan,{destination,authorize,deadline,validationId}) {
     validateQqMedia({message_id:validationId,type:plan?.type,name:plan?.name,mime_type:plan?.mimeType,data:plan?.data});
     plan=await prepareQqUpload(plan,{authorize});
     authorize();const accessToken=await getToken();authorize();
     if(deadline!==null&&deadline<=clock())throw new BridgeError('QQ passive reply window expired');
     const body=Buffer.from(JSON.stringify({file_type:{image:1,audio:3,file:4}[plan.type],file_name:plan.name,file_data:plan.data,srv_send_msg:false}));
     let response;
-    try{response=await(send.resourceRequester??send)(`${apiOrigin}/v2/users/${encodeURIComponent(config.ownerOpenid)}/files`,{purpose:'provider',hosts:[new URL(apiOrigin).hostname],headers:{Authorization:`QQBot ${accessToken}`,'Content-Type':'application/json','X-Bot-Appid':config.qqAppId},body,beforeConnect:authorize});}
+    try{response=await(send.resourceRequester??send)(`${apiOrigin}/v2/${destination}/files`,{purpose:'provider',hosts:[new URL(apiOrigin).hostname],headers:{Authorization:`QQBot ${accessToken}`,'Content-Type':'application/json','X-Bot-Appid':config.qqAppId},body,beforeConnect:authorize});}
     catch(error){if(error instanceof BridgeError&&error.code===-32012)throw error;throw new BridgeError('QQ media upload acknowledgement unknown',{uncertain:true});}
     finally{body.fill(0);}
     if(response.status===401){clearToken();throw new BridgeError('QQ authentication rejected',{retryable:true});}
@@ -184,7 +197,7 @@ export function createQqClient(config, send, clock = Date.now) {
     return {fileInfo:value.file_info,uploadedExpires:value.ttl===0?limit:Math.min(limit,clock()+value.ttl*1000)};
   }
   async function sendMedia(message,plan,{msgSeq,authorize=()=>{}}={}) {
-    if(message?.owner!==config.ownerOpenid||typeof plan.fileInfo!=='string'||!plan.fileInfo||plan.fileInfo.length>16384||!Number.isSafeInteger(plan.uploadedExpires)||plan.uploadedExpires<=clock()||!Number.isInteger(msgSeq)||msgSeq<1||msgSeq>5)throw new BridgeError('QQ media reply binding or uploaded file expired');
+    if(!qqRoute(config,message)||typeof plan.fileInfo!=='string'||!plan.fileInfo||plan.fileInfo.length>16384||!Number.isSafeInteger(plan.uploadedExpires)||plan.uploadedExpires<=clock()||!Number.isInteger(msgSeq)||msgSeq<1||msgSeq>5)throw new BridgeError('QQ media reply binding or uploaded file expired');
     return sendBody(message,{msg_type:7,media:{file_info:plan.fileInfo},msg_id:message.id,msg_seq:msgSeq},{authorize});
   }
   async function sendOwnerMedia(plan,{idempotencyKey,authorize}={}) {

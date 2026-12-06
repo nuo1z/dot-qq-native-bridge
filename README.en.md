@@ -4,6 +4,14 @@
 
 Connect one QQ bot and its paired owner to an existing ChatGPT dot. Text goes directly into the dot conversation. Images and files sent alone wait for the owner's next instruction. Replies preserve Markdown and can include downloaded files.
 
+## Answering a dot in QQ
+
+In the bound owner's private chat, reply with `/dot CARD_ID NUMBER` using the ID and option number printed on a confirmation or single-choice card. A tool approval applies once. Check changed or closed requests in ChatGPT. Sign-in and multi-field forms still open there.
+
+On Linux the bridge uses the kernel boot ID and util-linux's `/usr/bin/flock` to recover previous-boot locks. Legacy locks require file timestamps from before boot. WebSocket notifications wake the bridge immediately. A 30-second reconciliation poll catches missed updates, shortening to three seconds after a failed read.
+
+The optional MCP integration includes configured group mentions, saved task results, batching and local speech tools. Group mentions require approved group rules and a `conversation=configured` subscription. Private chat continues through the web bridge. [QQ configuration](docs/configuration.en.md)
+
 ## Install from GitHub source
 
 Use **Code → Download ZIP** or clone this repository. From the directory containing package.json, use Node **24.15 or a newer 24.x** and Go **1.26.11 or newer compatible**. Use one unprivileged account on Linux, or local NTFS and Python 3.10+ on Windows. Tests also require the OpenSSL CLI. The host needs network access to both providers.
@@ -38,7 +46,7 @@ The check validates local files. The probe reads your dot identity. Once running
 - Send up to ten files or images, 5 MiB per item, then send the instruction. Use `/cancel_attachments` to discard staged files. Long responses use a QQ long message or a complete Markdown attachment.
 - Set `NATIVE_FORWARD_UNSOLICITED=1` in the private native.env and restart to mirror new web replies, including scheduled reports and their attachments. The dot platform schedules report generation.
 - Queued inputs can reach dot after the QQ reply window expires. Late replies and parts exceeding the five-slot passive budget use the paired owner's proactive transport, subject to provider permissions and quota. Definite rejections become failed. Ambiguous sends are retained without automatic replay.
-- Group chat, multi-user routing, video and TTS are outside the preview. The audio codec needs WebAssembly SIMD support, including in virtual machines. Voice input needs device acceptance. The native transport depends on an undocumented upstream web protocol.
+- Native web messaging is for the bound owner. Group mentions and local speech synthesis require the optional MCP configuration above. Video input is unsupported. The audio codec needs WebAssembly SIMD support, including in virtual machines. Voice input needs device acceptance. The native transport depends on an undocumented upstream web protocol.
 - Existing MCP deployments can keep reminder and subscription tools. Share the original AppID lock and QQ credentials, use a distinct native database, drain the old event queue and stop the old QQ consumer before starting this mode. Load the original private environment and then the native env with `NATIVE_RETAIN_MCP=1`: `node --env-file=/private/legacy.env --env-file=/private/native.env native/main.js --run`. See the [legacy deployment guide](docs/deployment.en.md). Its Docker template is `Dockerfile.mcp`.
 
 ## Verify and license
